@@ -1,0 +1,26 @@
+# Build products and local toolchain
+/.build/
+/out/
+__pycache__/
+*.py[cod]
+*.o
+*.ko
+*.mod
+*.mod.c
+.*.cmd
+*.symversions
+Module.symvers
+modules.order
+.tmp_versions/
+
+# Device-specific diagnostics and private configuration
+/diagnostics/
+*.log
+*.btf
+*.bak
+*.part
+uids.txt
+
+# Distribute archives through Releases
+*.zip
+*.tar.gz

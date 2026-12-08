@@ -1,0 +1,2 @@
+# One application UID per line. Blank lines and # comments are ignored.
+# An empty list disables loading; no UID is selected implicitly.

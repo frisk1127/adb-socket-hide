@@ -1,0 +1,6 @@
+id=adb_socket_hide
+name=ADB Socket Hide
+version=0.1.4-uids
+versionCode=5
+author=Local integration; patch helper by bmax121; loader adapted from ymuuuu
+description=ADB hiding. Edit /data/adb/adb_socket_hide/uids.txt, one UID per line. No compiled-in target UID or global property watchdog.
