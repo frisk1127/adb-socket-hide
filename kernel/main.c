@@ -10,6 +10,7 @@
 #include <linux/kallsyms.h>
 #include <linux/net.h>
 #include <linux/namei.h>
+#include <linux/mutex.h>
 #include <linux/rcupdate.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
@@ -22,6 +23,7 @@
 #include "patch_memory.h"
 #include "policy.h"
 #include "property_views.h"
+#include "uid_scope.h"
 
 static bool enabled;
 module_param(enabled, bool, 0600);
@@ -31,9 +33,6 @@ module_param(ready, bool, 0400);
 static bool mask_properties;
 module_param(mask_properties, bool, 0600);
 MODULE_PARM_DESC(mask_properties, "Experimental per-open ADB property snapshots");
-static unsigned int target_uids[32];
-static unsigned int target_count;
-module_param_array(target_uids, uint, &target_count, 0400);
 
 typedef long (*syscall_fn)(const struct pt_regs *);
 static syscall_fn *table;
@@ -43,21 +42,20 @@ static atomic64_t hidden_connects = ATOMIC64_INIT(0);
 
 static int get_stats(char *buffer, const struct kernel_param *parameter)
 {
-	return scnprintf(buffer, PAGE_SIZE, "paths=%lld connects=%lld property_views=%lld property_failures=%lld remaps=%lld remap_failures=%lld\n",
+	return scnprintf(buffer, PAGE_SIZE, "paths=%lld connects=%lld property_views=%lld property_failures=%lld remaps=%lld remap_failures=%lld scope_count=%u scope_generation=%llu\n",
 		(long long)atomic64_read(&hidden_paths), (long long)atomic64_read(&hidden_connects),
 		(long long)atomic64_read(&property_views), (long long)atomic64_read(&property_failures),
-		(long long)atomic64_read(&property_remaps), (long long)atomic64_read(&remap_failures));
+		(long long)atomic64_read(&property_remaps), (long long)atomic64_read(&remap_failures),
+		adb_scope_count(), (unsigned long long)adb_scope_generation());
 }
 static const struct kernel_param_ops stats_ops = {.get = get_stats};
 module_param_cb(stats, &stats_ops, NULL, 0400);
 
 static bool selected(void)
 {
-	unsigned int uid = __kuid_val(current_uid()), i;
+	unsigned int uid = __kuid_val(current_uid());
 	if (!READ_ONCE(ready) || !READ_ONCE(enabled) || uid % 100000 < 10000) return false;
-	for (i = 0; i < target_count; i++)
-		if (uid == target_uids[i]) return true;
-	return false;
+	return adb_scope_contains(uid);
 }
 
 static int adbhide_file_path(struct file *file, char *buffer, size_t size)
@@ -204,7 +202,7 @@ struct hook {
 	syscall_fn saved_entry;
 	const char *previous_symbol;
 };
-#define HOOK(nr, name) {nr, wrapped_##name, &real_##name, NULL, NULL, "adb_socket_hide:real_" #name}
+#define HOOK(nr, name) {nr, wrapped_##name, &real_##name, NULL, NULL, "real_" #name}
 static struct hook hooks[] = {
 	HOOK(__NR_connect, connect), HOOK(__NR_getdents64, getdents),
 	HOOK(__NR_newfstatat, fstatat), HOOK(__NR_statx, statx),
@@ -219,9 +217,7 @@ static int __init adbhide_init(void)
 	int error;
 	bool requested = enabled;
 	WRITE_ONCE(enabled, false);
-	if (!target_count) return -EINVAL;
-	for (i = 0; i < target_count; i++)
-		if (target_uids[i] % 100000 < 10000) return -EINVAL;
+	if (!adb_scope_count()) return -EINVAL;
 	table = (void *)kallsyms_lookup_name("sys_call_table");
 	if (!table) return -ENOENT;
 	error = ksu_patch_memory_init();
@@ -239,8 +235,12 @@ static int __init adbhide_init(void)
 			goto release_owners;
 		}
 		preempt_enable();
-		if (hooks[i].owner && !strcmp(hooks[i].owner->name, "adb_socket_hide")) {
-			unsigned long slot = kallsyms_lookup_name(hooks[i].previous_symbol);
+		if (hooks[i].owner && (!strcmp(hooks[i].owner->name, "adb_socket_hide") ||
+				       !strcmp(hooks[i].owner->name, "adb_socket_hide_v012"))) {
+			char symbol[128];
+			unsigned long slot;
+			snprintf(symbol, sizeof(symbol), "%s:%s", hooks[i].owner->name, hooks[i].previous_symbol);
+			slot = kallsyms_lookup_name(symbol);
 			if (!slot || !READ_ONCE(*(syscall_fn *)slot)) { error = -ENOENT; goto release_owners; }
 			*hooks[i].original = READ_ONCE(*(syscall_fn *)slot);
 		}
@@ -253,7 +253,7 @@ static int __init adbhide_init(void)
 	WRITE_ONCE(ready, true);
 	WRITE_ONCE(enabled, requested);
 	pr_info("adb_socket_hide: native arm64 hooks installed, targets=%u, properties=%d, enabled=%d\n",
-		target_count, mask_properties, enabled);
+		adb_scope_count(), mask_properties, enabled);
 	return 0;
 rollback:
 	/* The failing write is included: a partial store must not leave a dangling hook. */
@@ -278,7 +278,7 @@ release_owners:
 module_init(adbhide_init);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Per-UID ADB socket hiding for arm64 Android 16 GKI 6.12");
-MODULE_VERSION("0.1.3-config");
+MODULE_VERSION("0.2.0-hot");
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
 struct layout_record { char type[32]; char member[48]; u32 offset; u32 size; };
@@ -288,6 +288,8 @@ static const struct layout_record layout[] __used __section(".adbhide.layout") =
 	SIZE(module), FIELD(module, name), FIELD(module, init), FIELD(module, arch),
 	FIELD(task_struct, cred), FIELD(task_struct, thread_info), FIELD(thread_info, preempt_count),
 	FIELD(cred, uid), FIELD(mm_struct, pgd), FIELD(task_struct, mm),
+	SIZE(mutex), FIELD(mutex, owner), SIZE(kernel_param_ops), FIELD(kernel_param_ops, set),
+	FIELD(kernel_param_ops, get), FIELD(kernel_param_ops, free),
 	FIELD(mm_struct, mm_users), FIELD(mm_struct, mmap_lock), SIZE(rw_semaphore),
 	FIELD(vm_area_struct, vm_start), FIELD(vm_area_struct, vm_end), FIELD(vm_area_struct, vm_file),
 	FIELD(vm_area_struct, vm_pgoff), FIELD(vm_area_struct, vm_flags),

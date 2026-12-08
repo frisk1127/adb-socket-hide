@@ -1,3 +1,3 @@
-obj-m += adb_socket_hide_v012.o
-adb_socket_hide_v012-y := main.o property_views.o patch_memory.o
+obj-m += adb_socket_hide_hot.o
+adb_socket_hide_hot-y := main.o uid_scope.o property_views.o patch_memory.o
 ccflags-y += -Werror

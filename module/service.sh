@@ -13,7 +13,5 @@ while [ "$(getprop sys.boot_completed)" != 1 ]; do
     sleep 1
     count=$((count + 1))
 done
-/system/bin/sh "$MODDIR/load.sh" --load || exit 1
-/system/bin/sh "$MODDIR/enable.sh" || exit 1
-printf 'ADB hiding active for UIDs: '
-cat "/sys/module/$KERNEL_NAME/parameters/target_uids"
+nohup "$MODDIR/bin/uid_watch" "$MODDIR" >> "$MODDIR/watch.log" 2>&1 </dev/null &
+echo "UID file watcher started; scope: $UID_FILE"

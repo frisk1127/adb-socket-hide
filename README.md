@@ -4,7 +4,7 @@
 以 Magisk 格式打包，可通过 KernelSU 安装，不依赖 SUSFS，不反复写入全局系统属性。
 
 > 实验软件：早期 v0.1.0 曾触发 kernel panic。修正后的 v0.1.2 在一台设备上完成运行测试；
-> 当前 v0.1.4 的配置版本已编译和静态检查，但尚未重新加载或验证开机自动加载。
+> v0.2.0 已在同一设备临时加载，验证 UID 热更新与文件监听；尚未验证新版开机自动加载。
 > 请勿将检测通过视为系统安全、长期稳定或无法被检测的保证。
 
 ## 原理
@@ -31,7 +31,8 @@
 |---|---|
 | v0.1.0 | 运行测试出现文件读计数异常和 kernel panic，已撤回 |
 | v0.1.2 | ADB Runtime 矛盾数 0、属性来源不一致数 0、faccessat/fchownat 时序异常 0/10000；进程派生和属性读取循环通过 |
-| v0.1.3–v0.1.4 | 移除内核默认 UID，改为独立文本配置；编译、结构布局和配置解析检查通过，未重新做内核加载测试 |
+| v0.1.3–v0.1.4 | 移除内核默认 UID，改为独立文本配置 |
+| v0.2.0 | 内核作用域增删、原子文件替换、非法输入保留旧值、空列表清空和并发更新测试通过；无重启 |
 
 v0.1.2 测试期间真实 adbd 进程没有重启，系统侧属性仍是 `running`／`adb`。
 没有进行外部电脑 USB 连接测试，也没有长期稳定性和重启自动加载验证。
@@ -45,7 +46,7 @@ v0.1.2 测试期间真实 adbd 进程没有重启，系统侧属性仍是 `runni
 作用域只读取一个独立文件：
 
 ```text
-/data/adb/adb_socket_hide/uids.txt
+/data/adb/modules/adb_socket_hide/uids.txt
 ```
 
 每行一个应用 UID，支持空行和 `#` 注释。例如：
@@ -57,10 +58,10 @@ v0.1.2 测试期间真实 adbd 进程没有重启，系统侧属性仍是 `runni
 ```
 
 - **不需要编辑任何 `.sh`。** 文件只作为数据读取，不会被执行。
-- 首次全新安装创建空列表，不默认选中任何应用；升级保留已有内容。
-- 自动去重，最多 32 个不同 UID。空列表、系统 UID 和非法内容会阻止加载。
+- 模块目录内只有一个 `uids.txt`，不再提供易混淆的 `default-uids.txt`。首次全新安装创建空列表；升级保留已有内容。
+- 自动去重，最多 32 个不同 UID。非法内容不覆盖当前作用域；保存空列表会清空作用域。初始空列表不会加载内核模块。
 - 同一 UID 下的所有进程都会受影响；应用重装后应重新核对 UID。
-- 修改列表后需重启生效，当前版本不支持热更新作用域。
+- 保存列表后约 200 ms 自动更新内核作用域，无需重启手机。已经运行的应用需重新打开，以刷新已有属性副本。
 
 查看应用 UID 和检查配置：
 
@@ -69,19 +70,20 @@ su -c 'cmd package list packages -U com.example.app'
 su -c 'sh /data/adb/modules/adb_socket_hide/load.sh --check-config'
 ```
 
-`service.sh` 等待启动完成后执行一次加载和启用，随后退出，没有常驻属性回写进程。
+`service.sh` 启动基于 inotify 的本地文件监听器，保存时才唤醒并重载 UID；不轮询、不回写全局属性。
+也可以点击模块管理器的操作按钮，或执行模块目录中的 `reload.sh` 手动重载。
 不要同时启用其他工具的全局 ADB 属性伪装；迁移前应自行保留原配置和恢复方式。
 
 ## 状态、暂停和卸载
 
-日志位于模块目录的 `service.log`、`load.log`。
-内核状态位于 `/sys/module/adb_socket_hide_v012/parameters/`，其中 `stats` 提供计数。
+日志位于模块目录的 `service.log`、`load.log`、`watch.log`。
+内核状态位于 `/sys/module/adb_socket_hide_hot/parameters/`，其中 `stats` 提供计数。
 
 ```sh
 su -c 'sh /data/adb/modules/adb_socket_hide/pause.sh'
 ```
 
-暂停不卸载内核钩子。现有属性副本需重启目标应用才能清除，彻底移除内核代码需要重启。
+暂停会停止监听器并关闭隐藏，不卸载内核钩子。现有属性副本需重启目标应用才能清除，彻底移除内核代码需要重启。
 卸载脚本会先停用隐藏，随后应重启设备。
 
 ## 已知边界
@@ -102,11 +104,11 @@ set -e
 mkdir -p .build/ddk
 python tools/fetch_headers.py "$PWD/.build/ddk/ddk-headers.tar.gz"
 python tools/prepare_ddk.py "$PWD/.build/ddk"
-make test loader probe module
+make test loader probe watcher module
 
 # 在目标设备读取 BTF，检查编译时结构布局
 su -c 'cat /sys/kernel/btf/vmlinux' > out/runtime.btf
-python tools/check_abi.py kernel/adb_socket_hide_v012.ko out/runtime.btf > out/abi-check.json
+python tools/check_abi.py kernel/adb_socket_hide_hot.ko out/runtime.btf > out/abi-check.json
 python tools/package.py
 ```
 

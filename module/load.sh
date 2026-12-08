@@ -9,8 +9,8 @@ MODDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 case "${1:-}" in --load|--check-config) ;; *) echo "Use --load or --check-config"; exit 2;; esac
 . "$MODDIR/internal.sh"
 . "$MODDIR/scope.sh"
-TARGET_UIDS=$(read_uid_file "$UID_FILE") || {
-    echo "Invalid or empty UID scope; write at most 32 application UIDs, one per line, in $UID_FILE"
+TARGET_UIDS=$(read_uid_file "$UID_FILE" 1) || {
+    echo "Invalid UID scope; write at most 32 application UIDs, one per line, in $UID_FILE"
     exit 2
 }
 case "$MASK_PROPERTIES" in 0|1) ;; *) echo "Invalid MASK_PROPERTIES"; exit 2;; esac
@@ -33,6 +33,7 @@ if [ -d "/sys/module/$KERNEL_NAME" ]; then
     cat "/sys/module/$KERNEL_NAME/parameters/target_uids"
     exit 0
 fi
+[ -n "$TARGET_UIDS" ] || { echo "Empty UID list; kernel module not loaded"; exit 0; }
 (cd "$MODDIR" && sha256sum -c checksums.sha256) || exit 1
 umask 077
 KPTR_SAVED=$(cat /proc/sys/kernel/kptr_restrict)

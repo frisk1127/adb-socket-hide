@@ -2,7 +2,7 @@
 # Parse data only; never source or evaluate the user's file.
 read_uid_file() {
     [ -r "$1" ] || { echo "UID file missing: $1" >&2; return 2; }
-    /system/bin/awk '
+    /system/bin/awk -v allow_empty="${2:-0}" '
     function invalid() { bad = 1; exit 2 }
     {
         sub(/#.*/, "")
@@ -18,7 +18,7 @@ read_uid_file() {
         }
     }
     END {
-        if (bad || !unique) exit 2
+        if (bad || (!unique && !allow_empty)) exit 2
         print output
     }' "$1"
 }
