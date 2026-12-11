@@ -22,3 +22,36 @@ read_uid_file() {
         print output
     }' "$1"
 }
+
+resolve_pkg_names() {
+    uids="${1:-}"
+    pkg_list="${2:-/data/system/packages.list}"
+    [ -n "$uids" ] && [ -r "$pkg_list" ] || return 0
+    /system/bin/awk -v uids="$uids" '
+    BEGIN {
+        n = split(uids, items, ",")
+        for (i = 1; i <= n; i++) {
+            if (items[i] ~ /^[0-9]+$/) {
+                u = items[i] + 0
+                want[sprintf("%.0f", u)] = 1
+                want[sprintf("%.0f", u % 100000)] = 1
+            }
+        }
+    }
+    NF >= 2 {
+        pkg = $1
+        raw_uid = $2
+        if (raw_uid !~ /^[0-9]+$/) next
+        key = sprintf("%.0f", raw_uid + 0)
+        if (!(key in want)) next
+        if (length(pkg) >= 128 || pkg !~ /^[A-Za-z0-9_]+(\.[A-Za-z0-9_]+)+$/) next
+        if (seen[pkg]++) next
+        next_len = length(output) + (output == "" ? 0 : 1) + length(pkg)
+        if (count >= 64 || next_len > 2048) next
+        output = output (output == "" ? "" : ",") pkg
+        count++
+    }
+    END {
+        if (output != "") print output
+    }' "$pkg_list"
+}

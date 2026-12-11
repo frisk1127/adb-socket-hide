@@ -1,6 +1,6 @@
 id=adb_socket_hide
 name=ADB Socket Hide
-version=0.2.0-hot
-versionCode=6
+version=0.2.1-hot
+versionCode=7
 author=Local integration; patch helper by bmax121; loader adapted from ymuuuu
 description=ADB hiding. Edit uids.txt in this module directory; saved UID changes apply automatically. No SUSFS dependency or global property writes.

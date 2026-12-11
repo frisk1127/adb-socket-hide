@@ -83,7 +83,7 @@ void adbhide_property_fd(unsigned int fd)
 /* Called only after a root-to-target UID transition, before the forked app starts. */
 void adbhide_remap_inherited(void)
 {
-	struct saved_mapping { struct file *file; unsigned long start, size; } saved[3];
+	struct saved_mapping { struct file *file; unsigned long start, size; } saved[8];
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	unsigned long next = 0, address;

@@ -33,4 +33,23 @@ with tempfile.TemporaryDirectory(prefix='uid-tests-', dir=root / 'out') as direc
     result = subprocess.run(['/system/bin/sh', '-c', '. "$1"; read_uid_file "$2"',
                              'scope-test', str(scope), str(filename)], capture_output=True, text=True)
     assert result.returncode != 0 and not result.stdout
-print(f'PASS: {len(cases) + 1} standalone UID-file cases')
+
+    pkg_list = Path(directory) / 'packages.list'
+    pkg_list.write_text(
+        'io.github.vvb2060.mahoshojo 10501 0 /data/user/0/io.github.vvb2060.mahoshojo\n'
+        'com.example.shared_a 10429 0 /data/user/0/com.example.shared_a\n'
+        'com.example.shared_b 10429 0 /data/user/0/com.example.shared_b\n'
+        'com.example.shared_a 10429 0 /data/user/0/com.example.shared_a\n'
+        'bad/pkg 10429 0 /data/user/0/bad\n'
+        'com.other.app 10999 0 /data/user/0/com.other.app\n'
+    )
+    res = subprocess.run(['/system/bin/sh', '-c', '. "$1"; resolve_pkg_names "$2" "$3"',
+                          'pkg-test', str(scope), '110501,10429', str(pkg_list)], capture_output=True, text=True)
+    assert res.returncode == 0 and res.stdout.strip() == 'io.github.vvb2060.mahoshojo,com.example.shared_a,com.example.shared_b', res
+    res_empty = subprocess.run(['/system/bin/sh', '-c', '. "$1"; resolve_pkg_names "$2" "$3"',
+                                'pkg-test', str(scope), '', str(pkg_list)], capture_output=True, text=True)
+    assert res_empty.returncode == 0 and res_empty.stdout.strip() == '', res_empty
+    res_missing = subprocess.run(['/system/bin/sh', '-c', '. "$1"; resolve_pkg_names "$2" "$3"',
+                                  'pkg-test', str(scope), '10501', str(pkg_list) + '.missing'], capture_output=True, text=True)
+    assert res_missing.returncode == 0 and res_missing.stdout.strip() == '', res_missing
+print(f'PASS: {len(cases) + 4} standalone UID-file and package-resolution cases')

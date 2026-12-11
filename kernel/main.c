@@ -24,6 +24,7 @@
 #include "policy.h"
 #include "property_views.h"
 #include "uid_scope.h"
+#include "uid_scope_policy.h"
 
 static bool enabled;
 module_param(enabled, bool, 0600);
@@ -39,23 +40,61 @@ static syscall_fn *table;
 static atomic_t inflight = ATOMIC_INIT(0);
 static atomic64_t hidden_paths = ATOMIC64_INIT(0);
 static atomic64_t hidden_connects = ATOMIC64_INIT(0);
+static atomic64_t isolated_tracked = ATOMIC64_INIT(0);
 
 static int get_stats(char *buffer, const struct kernel_param *parameter)
 {
-	return scnprintf(buffer, PAGE_SIZE, "paths=%lld connects=%lld property_views=%lld property_failures=%lld remaps=%lld remap_failures=%lld scope_count=%u scope_generation=%llu\n",
+	return scnprintf(buffer, PAGE_SIZE,
+		"paths=%lld connects=%lld property_views=%lld property_failures=%lld remaps=%lld remap_failures=%lld scope_count=%u scope_generation=%llu pkg_count=%u isolated_tracked=%lld isolated_active=%u\n",
 		(long long)atomic64_read(&hidden_paths), (long long)atomic64_read(&hidden_connects),
 		(long long)atomic64_read(&property_views), (long long)atomic64_read(&property_failures),
 		(long long)atomic64_read(&property_remaps), (long long)atomic64_read(&remap_failures),
-		adb_scope_count(), (unsigned long long)adb_scope_generation());
+		adb_scope_count(), (unsigned long long)adb_scope_generation(),
+		adb_pkg_count(), (long long)atomic64_read(&isolated_tracked), adb_iso_active_count());
 }
 static const struct kernel_param_ops stats_ops = {.get = get_stats};
 module_param_cb(stats, &stats_ops, NULL, 0400);
 
-static bool selected(void)
+enum adbhide_mode {
+	ADBHIDE_NONE = 0,
+	ADBHIDE_SOCKETS = 1,
+	ADBHIDE_FULL = 2,
+};
+
+static enum adbhide_mode selected_mode(void)
 {
 	unsigned int uid = __kuid_val(current_uid());
-	if (!READ_ONCE(ready) || !READ_ONCE(enabled) || uid % 100000 < 10000) return false;
-	return adb_scope_contains(uid);
+	bool allow_props = false;
+	if (!READ_ONCE(ready) || !READ_ONCE(enabled) || uid % 100000 < 10000)
+		return ADBHIDE_NONE;
+	if (adb_scope_contains(uid))
+		return ADBHIDE_FULL;
+	if (adb_uid_is_isolated(uid) && adb_iso_lookup(current->tgid, uid, &allow_props))
+		return allow_props ? ADBHIDE_FULL : ADBHIDE_SOCKETS;
+	return ADBHIDE_NONE;
+}
+
+static void adbhide_maybe_track_isolated(unsigned int fd, uid_t uid)
+{
+	char buffer[ADBHIDE_PATH_LIMIT], *path;
+	struct file *file;
+	bool artifact = false;
+	if (!adb_pkg_count()) return;
+	file = fget(fd);
+	if (!file) return;
+	if (file->f_path.dentry) {
+		rcu_read_lock();
+		artifact = !!adb_dname_is_app_artifact((const char *)READ_ONCE(file->f_path.dentry->d_name.name));
+		rcu_read_unlock();
+	}
+	if (artifact) {
+		path = d_path(&file->f_path, buffer, sizeof(buffer));
+		if (!IS_ERR(path) && adb_pkg_matches_path(path)) {
+			adb_iso_add(current->tgid, uid, false);
+			atomic64_inc(&isolated_tracked);
+		}
+	}
+	fput(file);
 }
 
 static int adbhide_file_path(struct file *file, char *buffer, size_t size)
@@ -95,21 +134,23 @@ static long __nocfi wrapped_connect(const struct pt_regs *regs)
 	int length = (int)regs->regs[2], error;
 	bool hide = false, abstract = false;
 	atomic_inc(&inflight);
-	if (selected() && length > offsetof(struct sockaddr_un, sun_path) &&
+	if (selected_mode() != ADBHIDE_NONE && length > offsetof(struct sockaddr_un, sun_path) &&
 	    length <= sizeof(address) &&
 	    !copy_from_user(&address, (void __user *)regs->regs[1], length) &&
 	    address.sun_family == AF_UNIX) {
 		int namesize = length - offsetof(struct sockaddr_un, sun_path);
 		abstract = address.sun_path[0] == 0;
-		if (abstract)
+		if (abstract) {
 			hide = namesize == sizeof("jdwp-control") &&
 			       !memcmp(address.sun_path + 1, "jdwp-control", sizeof("jdwp-control") - 1);
-		else if (memchr(address.sun_path, 0, namesize))
-			hide = !strcmp(address.sun_path, "/dev/socket/adbd");
+		} else {
+			size_t path_len = strnlen(address.sun_path, namesize);
+			hide = path_len == sizeof("/dev/socket/adbd") - 1 &&
+			       !memcmp(address.sun_path, "/dev/socket/adbd", sizeof("/dev/socket/adbd") - 1);
+		}
 		if (hide) {
 			socket = sockfd_lookup((int)regs->regs[0], &error);
-			hide = socket && socket->sk && socket->sk->sk_family == AF_UNIX &&
-			       socket->type == SOCK_SEQPACKET;
+			hide = socket && socket->sk && socket->sk->sk_family == AF_UNIX;
 			if (socket) sockfd_put(socket);
 		}
 	}
@@ -123,15 +164,23 @@ static long __nocfi wrapped_connect(const struct pt_regs *regs)
 
 static noinline long __nocfi path_call(const struct pt_regs *regs, syscall_fn original, bool open)
 {
-	bool target = selected();
+	enum adbhide_mode mode = selected_mode();
 	long ret;
 	atomic_inc(&inflight);
-	if (target && hidden_path((int)regs->regs[0], (const char __user *)regs->regs[1])) {
+	if (mode != ADBHIDE_NONE && hidden_path((int)regs->regs[0], (const char __user *)regs->regs[1])) {
 		atomic64_inc(&hidden_paths);
 		ret = -ENOENT;
 	} else {
 		ret = call_original(original, regs);
-		if (target && open && mask_properties && ret >= 0) adbhide_property_fd(ret);
+		if (open && ret >= 0) {
+			if (mode == ADBHIDE_FULL && READ_ONCE(mask_properties)) {
+				adbhide_property_fd(ret);
+			} else if (mode == ADBHIDE_NONE && READ_ONCE(ready) && READ_ONCE(enabled)) {
+				unsigned int uid = __kuid_val(current_uid());
+				if (adb_uid_is_isolated(uid))
+					adbhide_maybe_track_isolated(ret, uid);
+			}
+		}
 	}
 	atomic_dec(&inflight);
 	return ret;
@@ -157,7 +206,7 @@ static long __nocfi wrapped_getdents(const struct pt_regs *regs)
 	bool filter = false;
 	void *buffer;
 	atomic_inc(&inflight);
-	file = selected() ? fget((int)regs->regs[0]) : NULL;
+	file = selected_mode() != ADBHIDE_NONE ? fget((int)regs->regs[0]) : NULL;
 	if (file) {
 		filter = !adbhide_file_path(file, path, sizeof(path)) && !strcmp(path, "/dev/socket");
 		fput(file);
@@ -184,12 +233,24 @@ static long __nocfi wrapped_getdents(const struct pt_regs *regs)
 
 static long __nocfi wrapped_setresuid(const struct pt_regs *regs)
 {
-	uid_t before = __kuid_val(current_uid());
+	uid_t before = __kuid_val(current_uid()), after;
 	long ret;
 	atomic_inc(&inflight);
 	ret = call_original(real_setresuid, regs);
-	if (!ret && before == 0 && selected() && READ_ONCE(mask_properties))
-		adbhide_remap_inherited();
+	if (!ret && READ_ONCE(ready) && READ_ONCE(enabled)) {
+		after = __kuid_val(current_uid());
+		if (adb_uid_is_isolated(after)) {
+			adb_iso_purge_uid(after);
+			if (adb_scope_contains(before)) {
+				adb_iso_add(current->tgid, after, true);
+				atomic64_inc(&isolated_tracked);
+				if (READ_ONCE(mask_properties))
+					adbhide_remap_inherited();
+			}
+		} else if (before == 0 && adb_scope_contains(after) && READ_ONCE(mask_properties)) {
+			adbhide_remap_inherited();
+		}
+	}
 	atomic_dec(&inflight);
 	return ret;
 }
@@ -278,7 +339,7 @@ release_owners:
 module_init(adbhide_init);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("Per-UID ADB socket hiding for arm64 Android 16 GKI 6.12");
-MODULE_VERSION("0.2.0-hot");
+MODULE_VERSION("0.2.1-hot");
 MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
 
 struct layout_record { char type[32]; char member[48]; u32 offset; u32 size; };
@@ -286,7 +347,8 @@ struct layout_record { char type[32]; char member[48]; u32 offset; u32 size; };
 #define SIZE(t) {#t, "$size", 0, sizeof(struct t)}
 static const struct layout_record layout[] __used __section(".adbhide.layout") = {
 	SIZE(module), FIELD(module, name), FIELD(module, init), FIELD(module, arch),
-	FIELD(task_struct, cred), FIELD(task_struct, thread_info), FIELD(thread_info, preempt_count),
+	FIELD(task_struct, cred), FIELD(task_struct, tgid), FIELD(task_struct, thread_info),
+	FIELD(thread_info, preempt_count),
 	FIELD(cred, uid), FIELD(mm_struct, pgd), FIELD(task_struct, mm),
 	SIZE(mutex), FIELD(mutex, owner), SIZE(kernel_param_ops), FIELD(kernel_param_ops, set),
 	FIELD(kernel_param_ops, get), FIELD(kernel_param_ops, free),
@@ -294,7 +356,8 @@ static const struct layout_record layout[] __used __section(".adbhide.layout") =
 	FIELD(vm_area_struct, vm_start), FIELD(vm_area_struct, vm_end), FIELD(vm_area_struct, vm_file),
 	FIELD(vm_area_struct, vm_pgoff), FIELD(vm_area_struct, vm_flags),
 	FIELD(file, f_path), FIELD(file, f_mode), FIELD(file, f_flags), FIELD(file, f_inode),
-	FIELD(path, dentry), FIELD(path, mnt), FIELD(inode, i_size), FIELD(inode, i_mode),
+	FIELD(path, dentry), FIELD(path, mnt), FIELD(dentry, d_name), FIELD(qstr, name),
+	FIELD(inode, i_size), FIELD(inode, i_mode),
 	FIELD(inode, i_uid), FIELD(inode, i_gid), FIELD(socket, sk), FIELD(socket, file), FIELD(socket, type),
 	FIELD(sock, __sk_common), FIELD(sock_common, skc_family), FIELD(pt_regs, regs),
 };
